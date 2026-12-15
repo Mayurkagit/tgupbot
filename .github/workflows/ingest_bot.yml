@@ -21,4 +21,15 @@ jobs:
           pip install "telethon[cryptg]" cryptg aiohttp
 
       - name: Run ingest bot
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          INGEST_API_KEY: ${{ secrets.INGEST_API_KEY }}
+          BUNNY_STREAM_LIBRARY_ID: ${{ secrets.BUNNY_STREAM_LIBRARY_ID }}
+          BUNNY_STREAM_API_KEY: ${{ secrets.BUNNY_STREAM_API_KEY }}
+          ALLOWED_USER_ID: ${{ secrets.ALLOWED_USER_ID }}
+          DOWNLOAD_CONNECTIONS: ${{ secrets.DOWNLOAD_CONNECTIONS }}
         run: python ingest_bot.py
