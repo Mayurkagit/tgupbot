@@ -11,7 +11,7 @@ from telethon.network import MTProtoSender
 from telethon.sessions import StringSession
 from telethon.tl.functions.auth import ExportAuthorizationRequest, ImportAuthorizationRequest
 from telethon.tl.functions.upload import GetFileRequest
-from telethon.tl.types import Document, InputDocumentFileLocation
+from telethon.tl.types import Document, DocumentAttributeVideo, InputDocumentFileLocation
 
 
 def require_env(name: str) -> str:
@@ -231,6 +231,62 @@ def extract_media_filename_and_title(message) -> tuple[str, str]:
     return fallback, fallback
 
 
+def extract_video_duration_seconds(message) -> int | None:
+    file_duration = getattr(getattr(message, "file", None), "duration", None)
+    if file_duration is not None:
+        try:
+            duration = int(round(float(file_duration)))
+            if duration > 0:
+                return duration
+        except (TypeError, ValueError):
+            pass
+
+    doc = getattr(message.media, "document", None)
+    if isinstance(doc, Document):
+        for attr in getattr(doc, "attributes", []) or []:
+            if isinstance(attr, DocumentAttributeVideo):
+                raw_duration = getattr(attr, "duration", None)
+                if raw_duration is not None:
+                    try:
+                        duration = int(round(float(raw_duration)))
+                        if duration > 0:
+                            return duration
+                    except (TypeError, ValueError):
+                        pass
+    return None
+
+
+def format_duration_tag(seconds: int | None) -> str:
+    if seconds is None or seconds <= 0:
+        return ""
+    total_sec = int(seconds)
+    hours = total_sec // 3600
+    minutes = (total_sec % 3600) // 60
+    secs = total_sec % 60
+    if hours:
+        return f"[{hours}:{minutes:02d}:{secs:02d}]"
+    return f"[{minutes:02d}:{secs:02d}]"
+
+
+def apply_duration_to_title(title: str, duration_sec: int | None, is_note: bool) -> str:
+    if is_note or not duration_sec:
+        return title
+
+    tag = format_duration_tag(duration_sec)
+    if not tag or tag in title:
+        return title
+
+    # Avoid adding a second duration tag if one is already present.
+    import re
+    if re.search(r"\[\d{1,2}:\d{2}(?::\d{2})?\]", title):
+        return title
+
+    base, ext = os.path.splitext(title)
+    if ext:
+        return f"{base} {tag}{ext}"
+    return f"{title} {tag}"
+
+
 async def resolve_telegram_message(item: dict):
     msg = item.get("message")
     if msg is not None:
@@ -404,10 +460,10 @@ async def upload_video_to_bunny(file_path: str, title: str, status_cb=None) -> s
     return str(video_id)
 
 
-async def register_video_in_api(item: dict, bunny_video_id: str) -> dict:
+async def register_video_in_api(item: dict, bunny_video_id: str, final_title: str | None = None) -> dict:
     live_status["stage"] = "Registering video in API"
     payload = {
-        "title": item["title"],
+        "title": final_title if final_title is not None else item["title"],
         "filename": item["filename"],
         "bunnyVideoId": bunny_video_id,
         "bunny_video_id": bunny_video_id,
@@ -586,11 +642,14 @@ async def process_single_item(item: dict, idx: int, total: int):
             await register_note_in_api(item, temp_path)
             await update_prog(f"**Done (Note):** `{item['title']}` • DL `100.0%` | UL `100.0%`")
         else:
-            await update_prog(f"**Uploading video** `{item['title']}` to Bunny Stream...")
-            bunny_id = await upload_video_to_bunny(temp_path, item["title"], status_cb=update_prog)
-            await update_prog(f"**Registering video** `{item['title']}` (`{bunny_id}`)...")
-            await register_video_in_api(item, bunny_id)
-            await update_prog(f"**Done (Video):** `{item['title']}` (`{bunny_id}`) • DL `100.0%` | UL `100.0%`")
+            final_title = apply_duration_to_title(
+                item["title"], item.get("duration_sec"), is_note=False
+            )
+            await update_prog(f"**Uploading video** `{final_title}` to Bunny Stream...")
+            bunny_id = await upload_video_to_bunny(temp_path, final_title, status_cb=update_prog)
+            await update_prog(f"**Registering video** `{final_title}` (`{bunny_id}`)...")
+            await register_video_in_api(item, bunny_id, final_title=final_title)
+            await update_prog(f"**Done (Video):** `{final_title}` (`{bunny_id}`) • DL `100.0%` | UL `100.0%`")
 
     except Exception as e:
         item["last_error"] = str(e)
@@ -893,13 +952,17 @@ async def on_userbot_media(event):
     if active_selection.get("subsection"):
         path_parts.append(node_label(active_selection["subsection"]))
 
+    duration_sec = extract_video_duration_seconds(event.message)
+    # Telethon may expose a video as a document; duration metadata is a reliable fallback.
+    is_video = bool(event.video) or duration_sec is not None
     queued_entry = {
         "message": event.message,
         "source_chat_id": event.chat_id,
         "source_message_id": event.id,
         "filename": exact_name,
         "title": exact_title,
-        "is_video": bool(event.video),
+        "is_video": is_video,
+        "duration_sec": duration_sec,
         "mode": active_selection.get("mode", "video"),
         "course_id": active_selection["course"].get("id"),
         "subject_id": active_selection["subject"].get("id"),
@@ -909,8 +972,11 @@ async def on_userbot_media(event):
     }
     pending_queue.append(queued_entry)
     save_state()
+    display_title = apply_duration_to_title(
+        exact_title, duration_sec, is_note=queued_entry["mode"] == "note"
+    )
     await event.respond(
-        f"Queued (`#{len(pending_queue)}`): `{exact_name}`\n"
+        f"Queued (`#{len(pending_queue)}`): `{display_title}`\n"
         f"Target: `{queued_entry['path_label']}`"
     )
 
