@@ -1,4 +1,7 @@
 import asyncio
+import contextvars
+import copy
+import re
 import gc
 import json
 import math
@@ -10,6 +13,8 @@ from telethon import Button, TelegramClient, events
 from telethon.network import MTProtoSender
 from telethon.sessions import StringSession
 from telethon.tl.functions.auth import ExportAuthorizationRequest, ImportAuthorizationRequest
+from telethon.tl.alltlobjects import LAYER
+from telethon.tl.functions import InvokeWithLayerRequest
 from telethon.tl.functions.upload import GetFileRequest
 from telethon.tl.types import Document, DocumentAttributeVideo, InputDocumentFileLocation
 
@@ -34,7 +39,7 @@ BUNNY_STREAM_LIBRARY_ID = require_env("BUNNY_STREAM_LIBRARY_ID")
 BUNNY_STREAM_API_KEY = require_env("BUNNY_STREAM_API_KEY")
 
 ALLOWED_USER_ID = int(os.environ["ALLOWED_USER_ID"]) if os.environ.get("ALLOWED_USER_ID", "").strip() else None
-DOWNLOAD_CONNECTIONS = int(os.environ.get("DOWNLOAD_CONNECTIONS", "8"))
+DOWNLOAD_CONNECTIONS = int(os.environ.get("DOWNLOAD_CONNECTIONS") or "8")
 TEMP_DIR = "/kaggle/tmp" if os.path.isdir("/kaggle/tmp") else "/tmp/tg_ingest_work"
 STATE_FILE = os.path.join(TEMP_DIR, "ingest_state.json")
 # ----------------------------------------------------------------
@@ -69,17 +74,28 @@ worker_running = False
 worker_lock = asyncio.Lock()
 status_chat_id: int | None = None
 
-live_status = {
-    "active": False,
-    "index": 0,
-    "total": 0,
-    "filename": "",
-    "stage": "Idle",
-    "dl_pct": 0.0,
-    "ul_pct": 0.0,
-    "speed_mb": 0.0,
-    "target": "",
-}
+PARALLEL_FILES = int(os.environ.get("PARALLEL_FILES") or "2")
+_current = contextvars.ContextVar("current")
+
+
+class LiveStatus:
+    def __setitem__(self, key, value):
+        d = _current.get()
+        if key == "stage" and d.get("stage") != value:
+            d["since"] = time.time()
+        d[key] = value
+
+
+live_status = LiveStatus()
+running: dict = {}  # task -> (item, progress)
+done_keys: list[str] = []
+recent: list[dict] = []
+held: list[dict] = []  # duplicates waiting for confirmation
+results = {"ok": 0, "failed": []}
+dash_msg = None
+dash_lock = asyncio.Lock()
+refresh_task = None
+stopping = False
 
 
 def is_authorized(sender_id: int) -> bool:
@@ -97,7 +113,7 @@ def save_state():
         os.makedirs(TEMP_DIR, exist_ok=True)
         serializable_queue = [
             {k: v for k, v in item.items() if k != "message"}
-            for item in pending_queue
+            for item in [i for i, _ in running.values()] + pending_queue
         ]
         serializable_failed = [
             {k: v for k, v in item.items() if k != "message"}
@@ -112,6 +128,8 @@ def save_state():
             "subsection": active_selection.get("subsection"),
             "pending_queue": serializable_queue,
             "failed_items": serializable_failed,
+            "done_keys": done_keys[-2000:],
+            "recent": recent,
         }
         tmp_state = STATE_FILE + ".tmp"
         with open(tmp_state, "w", encoding="utf-8") as f:
@@ -140,19 +158,34 @@ def load_state():
             active_selection["subsection"] = data["subsection"]
         pending_queue = data.get("pending_queue") or []
         failed_items = data.get("failed_items") or []
+        done_keys[:] = data.get("done_keys") or []
+        recent[:] = data.get("recent") or []
     except Exception:
         pass
 
 
 def format_live_box() -> str:
-    if not live_status["active"]:
-        return "**Current Activity:** Idle (waiting for queue start or new files)"
-    return (
-        f"**Current Activity:** `{live_status['stage']}` ([{live_status['index']}/{live_status['total']}])\n"
-        f"**File:** `{live_status['filename']}`\n"
-        f"**Destination:** `{live_status['target']}`\n"
-        f"**Download:** `{live_status['dl_pct']:.1f}%` | **Upload:** `{live_status['ul_pct']:.1f}%` | **Speed:** `{live_status['speed_mb']:.2f} MB/s`"
-    )
+    lines = []
+    for item, d in running.values():
+        dl = d.get("ul_pct", 0) == 0
+        pct = d.get("dl_pct" if dl else "ul_pct", 0)
+        eta = ""
+        if 1 < pct < 100:
+            left = int((time.time() - d.get("since", time.time())) * (100 - pct) / pct)
+            eta = f" | {left // 60}m {left % 60:02d}s left"
+        bar = "█" * int(pct // 10) + "░" * (10 - int(pct // 10))
+        lines.append(f"`{item['filename'][:40]}`\n{d.get('stage', 'Waiting')}\n{bar} {pct:.0f}% | {d.get('speed_mb', 0):.1f} MB/s{eta}")
+    return "\n\n".join(lines) or "Idle"
+
+
+def friendly(err) -> str:
+    t = str(err)
+    for key, text in (("401", "Key rejected. Check your API keys."), ("403", "Access denied. Check your API keys."),
+                      ("Bunny", "Bunny upload failed."), ("API registration", "Your website API refused it."),
+                      ("Download", "Telegram download failed.")):
+        if key in t:
+            return f"{text} ({t[:80]})"
+    return t[:120]
 
 
 def format_path(st: dict) -> str:
@@ -175,6 +208,42 @@ def format_path(st: dict) -> str:
     )
 
 
+INGEST_CHATS: set[int] = set()
+
+
+async def read_json(resp):
+    text = await resp.text()
+    try:
+        return json.loads(text)
+    except ValueError:
+        if resp.status < 400:
+            raise RuntimeError(f"Expected JSON, got: {text[:200]}")
+        return text[:200]
+
+
+async def with_retries(label, fn, attempts=4):
+    for n in range(1, attempts + 1):
+        try:
+            return await fn()
+        except Exception as e:
+            print(f"{label}: attempt {n}/{attempts} failed: {e!r}")
+            if n == attempts:
+                raise RuntimeError(f"{label}: {e!r}") from e
+            await asyncio.sleep(getattr(e, "seconds", 2 ** n))
+
+
+async def check_bunny() -> str:
+    url = f"https://video.bunnycdn.com/library/{BUNNY_STREAM_LIBRARY_ID}/videos?itemsPerPage=1"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers={"AccessKey": BUNNY_STREAM_API_KEY}, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                if resp.status == 200:
+                    return "Bunny: connected"
+                return f"Bunny: FAILED ({resp.status}). Check the Stream library ID and API key secrets."
+    except Exception as e:
+        return f"Bunny: unreachable ({e!r})"
+
+
 def api_headers() -> dict:
     return {
         "x-ingest-key": INGEST_API_KEY,
@@ -187,7 +256,7 @@ async def fetch_curriculum_tree() -> list[dict]:
     url = f"{API_BASE_URL}/api/ingest/curriculum"
     async with aiohttp.ClientSession() as session:
         async with session.get(url, headers=api_headers(), timeout=aiohttp.ClientTimeout(total=30)) as resp:
-            data = await resp.json()
+            data = await read_json(resp)
             if resp.status >= 400:
                 raise RuntimeError(f"Curriculum fetch failed ({resp.status}): {data}")
             if isinstance(data, list):
@@ -307,7 +376,9 @@ async def _create_dc_sender(client: TelegramClient, dc_id: int) -> MTProtoSender
         exported = await client(ExportAuthorizationRequest(dc_id))
         sender = MTProtoSender(None, loggers=client._log)
         await sender.connect(client._connection(dc.ip_address, dc.port, dc.id, loggers=client._log, proxy=client._proxy))
-        await sender.send(ImportAuthorizationRequest(id=exported.id, bytes=exported.bytes))
+        init = copy.copy(client._init_request)
+        init.query = ImportAuthorizationRequest(id=exported.id, bytes=exported.bytes)
+        await sender.send(InvokeWithLayerRequest(LAYER, init))
     else:
         sender = MTProtoSender(client.session.auth_key, loggers=client._log)
         await sender.connect(client._connection(dc.ip_address, dc.port, dc.id, loggers=client._log, proxy=client._proxy))
@@ -341,7 +412,8 @@ async def fast_download_media(client: TelegramClient, message, dest_path: str, s
     try:
         for _ in range(conn_count):
             senders.append(await _create_dc_sender(client, dc_id))
-    except Exception:
+    except Exception as e:
+        print(f"Fast download unavailable, using single stream: {e!r}")
         for s in senders:
             try:
                 await s.disconnect()
@@ -371,7 +443,10 @@ async def fast_download_media(client: TelegramClient, message, dest_path: str, s
             except asyncio.QueueEmpty:
                 break
             offset = part_idx * part_size
-            res = await sender.send(GetFileRequest(location=location, offset=offset, limit=part_size))
+            async def get_part():
+                return await asyncio.wait_for(sender.send(GetFileRequest(location=location, offset=offset, limit=part_size)), 60)
+
+            res = await with_retries(f"part {part_idx}", get_part, attempts=3)
             chunk = res.bytes
             async with write_lock:
                 with open(dest_path, "r+b") as f:
@@ -391,9 +466,13 @@ async def fast_download_media(client: TelegramClient, message, dest_path: str, s
                     )
             queue.task_done()
 
+    tasks = [asyncio.create_task(worker(s)) for s in senders for _ in range(3)]
     try:
-        await asyncio.gather(*(worker(s) for s in senders))
+        await asyncio.gather(*tasks)
     finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         for s in senders:
             try:
                 await s.disconnect()
@@ -412,7 +491,7 @@ async def upload_video_to_bunny(file_path: str, title: str, status_cb=None) -> s
     connector = aiohttp.TCPConnector(limit=16, force_close=False)
     async with aiohttp.ClientSession(connector=connector) as session:
         async with session.post(create_url, headers=headers, json={"title": title}, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-            body = await resp.json()
+            body = await read_json(resp)
             if resp.status >= 400:
                 raise RuntimeError(f"Bunny create video failed ({resp.status}): {body}")
             video_id = body.get("guid") or body.get("videoId") or body.get("id")
@@ -451,10 +530,17 @@ async def upload_video_to_bunny(file_path: str, title: str, status_cb=None) -> s
             "Content-Length": str(file_size),
             "Content-Type": "application/octet-stream",
         }
-        async with session.put(upload_url, headers=put_headers, data=file_sender(), timeout=aiohttp.ClientTimeout(total=None)) as put_resp:
-            if put_resp.status >= 400:
-                err_txt = await put_resp.text()
-                raise RuntimeError(f"Bunny binary upload failed ({put_resp.status}): {err_txt}")
+        try:
+            async with session.put(upload_url, headers=put_headers, data=file_sender(), timeout=aiohttp.ClientTimeout(total=None, sock_read=600)) as put_resp:
+                if put_resp.status >= 400:
+                    raise RuntimeError(f"Bunny binary upload failed ({put_resp.status}): {await put_resp.text()}")
+        except BaseException:
+            try:
+                async with session.delete(upload_url, headers=headers):
+                    pass
+            except Exception:
+                pass
+            raise
 
     live_status["ul_pct"] = 100.0
     return str(video_id)
@@ -478,10 +564,11 @@ async def register_video_in_api(item: dict, bunny_video_id: str, final_title: st
         "section_id": item["section_id"],
         "subsection_id": item["subsection_id"],
     }
+    payload = {k: v for k, v in payload.items() if v is not None}
     url = f"{API_BASE_URL}/api/ingest/videos"
     async with aiohttp.ClientSession() as session:
         async with session.post(url, headers={**api_headers(), "Content-Type": "application/json"}, json=payload, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-            data = await resp.json()
+            data = await read_json(resp)
             if resp.status >= 400:
                 raise RuntimeError(f"API /api/ingest/videos failed ({resp.status}): {data}")
             return data
@@ -510,8 +597,8 @@ async def register_note_in_api(item: dict, file_path: str) -> dict:
     with open(file_path, "rb") as fh:
         form.add_field("file", fh, filename=item["filename"], content_type="application/octet-stream")
         async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=api_headers(), data=form, timeout=aiohttp.ClientTimeout(total=120)) as resp:
-                data = await resp.json()
+            async with session.post(url, headers=api_headers(), data=form, timeout=aiohttp.ClientTimeout(total=900)) as resp:
+                data = await read_json(resp)
                 if resp.status >= 400:
                     raise RuntimeError(f"API /api/ingest/notes failed ({resp.status}): {data}")
                 live_status["ul_pct"] = 100.0
@@ -548,7 +635,8 @@ def build_queue_text() -> str:
 
 
 async def send_bot_menu(event, prefix_text: str = "", edit: bool = False):
-    await fetch_curriculum_tree()
+    if not tree_cache:
+        await fetch_curriculum_tree()
     buttons = [
         [Button.inline("1. Pick Course", b"pick_course"), Button.inline("2. Pick Subject", b"pick_subject")],
         [Button.inline("3. Pick Section", b"pick_section"), Button.inline("4. Pick Sub-section", b"pick_subsection")],
@@ -556,6 +644,8 @@ async def send_bot_menu(event, prefix_text: str = "", edit: bool = False):
             Button.inline("Mode: Videos" if active_selection.get("mode") != "video" else "Mode: Videos (Active)", b"mode_video"),
             Button.inline("Mode: Notes/PDF" if active_selection.get("mode") != "note" else "Mode: Notes/PDF (Active)", b"mode_note"),
         ],
+        [Button.inline("Recent targets", b"recent"), Button.inline("Sort queue by name", b"sort")],
+        [Button.inline("Stop upload", b"stop"), Button.inline("Add held duplicates", b"add_dupes")],
         [
             Button.inline("Next Section (Same Course)", b"next_section"),
             Button.inline("Pick Another Course", b"pick_course"),
@@ -580,110 +670,119 @@ async def send_bot_menu(event, prefix_text: str = "", edit: bool = False):
         await event.respond(body, buttons=buttons)
 
 
-async def post_status(text: str):
+async def post_status(text: str, buttons=None):
     if status_chat_id is not None:
         try:
-            await bot_client.send_message(status_chat_id, text)
+            await bot_client.send_message(status_chat_id, text, buttons=buttons)
         except Exception:
             pass
 
 
-async def process_single_item(item: dict, idx: int, total: int):
-    temp_path = None
-    last_msg = None
-    live_status.update({
-        "active": True,
-        "index": idx,
-        "total": total,
-        "filename": item["filename"],
-        "stage": "Preparing",
-        "dl_pct": 0.0,
-        "ul_pct": 0.0,
-        "speed_mb": 0.0,
-        "target": item["path_label"],
-    })
-
-    async def update_prog(msg_text: str):
-        nonlocal last_msg
-        if status_chat_id is None:
-            return
+async def refresh_dashboard():
+    global dash_msg
+    if status_chat_id is None:
+        return
+    async with dash_lock:
+        text = (f"**Dashboard**\n{format_path(active_selection)}\n\n{format_live_box()}\n\n"
+                f"Done: {results['ok']} | Failed: {len(results['failed'])} | Waiting: {len(pending_queue)}")
+        buttons = [[Button.inline("Stop", b"stop") if worker_running else Button.inline("Start", b"start_queue"),
+                    Button.inline("Menu", b"back_menu")]]
         try:
-            header = f"[{idx}/{total}] `{item['path_label']}`\n"
-            if last_msg is None:
-                last_msg = await bot_client.send_message(status_chat_id, header + msg_text)
+            if dash_msg is None:
+                dash_msg = await bot_client.send_message(status_chat_id, text, buttons=buttons)
             else:
-                await last_msg.edit(header + msg_text)
-        except Exception:
-            pass
+                await dash_msg.edit(text, buttons=buttons)
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                dash_msg = None
 
+
+def schedule_refresh():
+    global refresh_task
+    async def later():
+        await asyncio.sleep(1.5)
+        await refresh_dashboard()
+    if refresh_task is None or refresh_task.done():
+        refresh_task = asyncio.create_task(later())
+
+
+def dup_key(item):
+    return "|".join(str(item.get(k)) for k in ("mode", "subject_id", "section_id", "subsection_id", "filename", "size"))
+
+
+async def process_single_item(item: dict, progress: dict, previous, finished):
+    _current.set(progress)
+    temp_path = None
     try:
         os.makedirs(TEMP_DIR, exist_ok=True)
         ext = os.path.splitext(item["filename"])[1] or ".bin"
         with tempfile.NamedTemporaryFile(dir=TEMP_DIR, delete=False, suffix=ext) as tf:
             temp_path = tf.name
 
-        msg_obj = await resolve_telegram_message(item)
-        await update_prog(f"**Downloading** `{item['filename']}`...")
-        await fast_download_media(
-            user_client,
-            msg_obj,
-            temp_path,
-            status_cb=update_prog,
-            label=item["filename"],
-        )
+        async def download():
+            msg_obj = await resolve_telegram_message(item)
+            try:
+                await fast_download_media(user_client, msg_obj, temp_path)
+                expected = getattr(msg_obj.document, "size", None)
+                if expected and os.path.getsize(temp_path) != expected:
+                    raise RuntimeError("Downloaded size does not match")
+            except Exception:
+                item.pop("message", None)
+                raise
 
         is_note = item["mode"] == "note" or (
             not item["is_video"]
-            and item["filename"].lower().endswith((".pdf", ".doc", ".docx", ".ppt", ".pptx", ".txt", ".zip"))
-        )
-
+            and item["filename"].lower().endswith((".pdf", ".doc", ".docx", ".ppt", ".pptx", ".txt", ".zip")))
+        title = apply_duration_to_title(item["title"], item.get("duration_sec"), is_note)
+        if not item.get("bunny_id"):
+            await with_retries("Download", download)
+        if not is_note and not item.get("bunny_id"):
+            item["bunny_id"] = await with_retries("Bunny upload", lambda: upload_video_to_bunny(temp_path, title))
+        live_status["stage"] = "Waiting for earlier file"
+        if previous:
+            await previous.wait()  # register in queue order
         if is_note:
-            await update_prog(f"**Uploading note** `{item['title']}` to API...")
-            await register_note_in_api(item, temp_path)
-            await update_prog(f"**Done (Note):** `{item['title']}` • DL `100.0%` | UL `100.0%`")
+            await with_retries("Note upload", lambda: register_note_in_api(item, temp_path))
         else:
-            final_title = apply_duration_to_title(
-                item["title"], item.get("duration_sec"), is_note=False
-            )
-            await update_prog(f"**Uploading video** `{final_title}` to Bunny Stream...")
-            bunny_id = await upload_video_to_bunny(temp_path, final_title, status_cb=update_prog)
-            await update_prog(f"**Registering video** `{final_title}` (`{bunny_id}`)...")
-            await register_video_in_api(item, bunny_id, final_title=final_title)
-            await update_prog(f"**Done (Video):** `{final_title}` (`{bunny_id}`) • DL `100.0%` | UL `100.0%`")
-
+            await with_retries("API registration", lambda: register_video_in_api(item, item["bunny_id"], final_title=title))
+        results["ok"] += 1
+        done_keys.append(dup_key(item))
     except Exception as e:
         item["last_error"] = str(e)
         failed_items.append({k: v for k, v in item.items() if k != "message"})
-        save_state()
-        await post_status(f"[{idx}/{total}] **Failed** `{item['filename']}`:\n`{e}`")
+        results["failed"].append(f"`{item['filename']}`: {friendly(e)}")
     finally:
+        finished.set()
         cleanup_temp_file(temp_path)
 
 
 async def run_queue_worker():
-    global worker_running
-    async with worker_lock:
-        if worker_running:
-            return
-        worker_running = True
-        try:
-            total_initial = len(pending_queue)
-            done_count = 0
-            while pending_queue:
-                next_item = pending_queue.pop(0)
-                save_state()
-                done_count += 1
-                await process_single_item(next_item, done_count, max(total_initial, done_count))
-            live_status["active"] = False
-            live_status["stage"] = "Completed"
+    global worker_running, stopping, dash_msg
+    if worker_running:
+        return
+    worker_running, stopping, dash_msg = True, False, None
+    results.update(ok=0, failed=[])
+    previous = None
+    try:
+        while running or (pending_queue and not stopping):
+            while pending_queue and len(running) < PARALLEL_FILES and not stopping:
+                item, progress, finished = pending_queue.pop(0), {}, asyncio.Event()
+                task = asyncio.create_task(process_single_item(item, progress, previous, finished))
+                running[task], previous = (item, progress), finished
             save_state()
-            await post_status(
-                f"Batch complete: `{done_count}` processed, `{len(failed_items)}` failed. Temp files and RAM cleaned."
-            )
-        finally:
-            worker_running = False
-            live_status["active"] = False
-            gc.collect()
+            await refresh_dashboard()
+            done, _ = await asyncio.wait(list(running), timeout=4, return_when=asyncio.FIRST_COMPLETED)
+            cancelled = [running[t][0] for t in running if t in done and t.cancelled()]
+            pending_queue[:0] = cancelled
+            for t in done:
+                running.pop(t)
+    finally:
+        worker_running = False
+        save_state()
+        await refresh_dashboard()
+        bad = "\n".join(results["failed"][:15])
+        await post_status(f"**{'Stopped' if stopping else 'Finished'}**\nUploaded: {results['ok']} | Failed: {len(results['failed'])} | Waiting: {len(pending_queue)}\n{bad}",
+                          buttons=[[Button.inline("Retry Failed", b"retry_failed")]] if bad else None)
 
 
 @bot_client.on(events.NewMessage(pattern=r"^/start$"))
@@ -694,7 +793,7 @@ async def on_bot_start(event):
     status_chat_id = event.chat_id
     save_state()
     try:
-        await send_bot_menu(event, "Bot ready and synced with curriculum.")
+        await send_bot_menu(event, await check_bunny())
     except Exception as e:
         await event.respond(f"Failed to load curriculum: {e}")
 
@@ -724,6 +823,20 @@ async def on_bot_clear_cmd(event):
     await event.respond(f"Cleared `{count}` queued item(s).")
 
 
+async def show_next(event, step):
+    if step == "pick_subject":
+        nodes, prefix, extra = get_subjects(active_selection["course"]), "set_subject", []
+    elif step == "pick_section":
+        nodes, prefix = get_sections(active_selection["subject"]), "set_section"
+        extra = [[Button.inline("Upload here (Subject)", b"clear_section")]]
+    else:
+        active_selection["_flat_subs"] = flatten_subsections(active_selection["section"])
+        nodes, prefix = [x["node"] for x in active_selection["_flat_subs"]], "set_subsection"
+        extra = [[Button.inline("Upload here (Section)", b"clear_subsection")]]
+    buttons = extra + [[Button.inline(node_label(n, str(i + 1)), f"{prefix}:{i}".encode())] for i, n in enumerate(nodes)]
+    await event.edit("Choose:", buttons=buttons + [[Button.inline("Menu", b"back_menu")]])
+
+
 @bot_client.on(events.CallbackQuery)
 async def on_bot_callback(event):
     global status_chat_id
@@ -734,7 +847,35 @@ async def on_bot_callback(event):
 
     data = event.data.decode("utf-8", errors="ignore")
     try:
-        if data == "back_menu":
+        global stopping
+        if data == "stop":
+            stopping = bool(running)
+            for t in list(running):
+                t.cancel()
+            await event.answer("Stopping..." if stopping else "Nothing is uploading")
+
+        elif data == "sort":
+            pending_queue.sort(key=lambda i: [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", i["filename"])])
+            save_state()
+            await event.answer("Queue sorted")
+
+        elif data == "add_dupes":
+            await event.answer(f"Added {len(held)} duplicate(s)")
+            pending_queue.extend(held)
+            held.clear()
+            save_state()
+            schedule_refresh()
+
+        elif data == "recent":
+            buttons = [[Button.inline(r["label"][-60:], f"use:{i}".encode())] for i, r in enumerate(recent)]
+            await event.edit("Recent targets:", buttons=buttons + [[Button.inline("Menu", b"back_menu")]])
+
+        elif data.startswith("use:"):
+            active_selection.update(recent[int(data[4:])]["nodes"])
+            save_state()
+            await send_bot_menu(event, edit=True)
+
+        elif data == "back_menu":
             await send_bot_menu(event, edit=True)
 
         elif data == "live_progress":
@@ -832,7 +973,11 @@ async def on_bot_callback(event):
             active_selection["subsection"] = None
             save_state()
             await event.answer("Course selected")
-            await send_bot_menu(event, edit=True)
+            if get_subjects(active_selection["course"]):
+                data = "pick_subject"
+                await show_next(event, data)
+            else:
+                await send_bot_menu(event, edit=True)
 
         elif data == "pick_subject":
             if not active_selection.get("course"):
@@ -855,7 +1000,11 @@ async def on_bot_callback(event):
             active_selection["subsection"] = None
             save_state()
             await event.answer("Subject selected")
-            await send_bot_menu(event, edit=True)
+            if get_sections(active_selection["subject"]):
+                data = "pick_section"
+                await show_next(event, data)
+            else:
+                await send_bot_menu(event, edit=True)
 
         elif data == "pick_section":
             if not active_selection.get("subject"):
@@ -869,6 +1018,7 @@ async def on_bot_callback(event):
                 [Button.inline(node_label(sec, f"Section {i}"), f"set_section:{i}".encode())]
                 for i, sec in enumerate(sections)
             ]
+            btns.insert(0, [Button.inline("Upload directly to Subject", b"clear_section")])
             await event.edit("Select a **Section**:", buttons=btns)
 
         elif data.startswith("set_section:"):
@@ -877,7 +1027,11 @@ async def on_bot_callback(event):
             active_selection["subsection"] = None
             save_state()
             await event.answer("Section selected")
-            await send_bot_menu(event, edit=True)
+            if flatten_subsections(active_selection["section"]):
+                data = "pick_subsection"
+                await show_next(event, data)
+            else:
+                await send_bot_menu(event, edit=True)
 
         elif data == "pick_subsection":
             if not active_selection.get("section"):
@@ -889,6 +1043,12 @@ async def on_bot_callback(event):
                 btns.append([Button.inline(item["display"], f"set_subsection:{i}".encode())])
             active_selection["_flat_subs"] = flat_subs
             await event.edit("Select a **Sub-section** (or use the Section directly):", buttons=btns)
+
+        elif data == "clear_section":
+            active_selection["section"] = active_selection["subsection"] = None
+            save_state()
+            await event.answer("Uploading directly to Subject")
+            await send_bot_menu(event, edit=True)
 
         elif data == "clear_subsection":
             active_selection["subsection"] = None
@@ -921,21 +1081,21 @@ async def on_bot_callback(event):
                 return
             await event.answer("Starting sequential queue upload")
             asyncio.create_task(run_queue_worker())
-            await send_bot_menu(event, f"Started uploading `{len(pending_queue)}` item(s) one by one.", edit=True)
 
     except Exception as e:
-        await event.respond(f"Selection error: {e}")
+        if "not modified" not in str(e).lower():
+            await event.respond(f"Selection error: {e}")
 
 
 @user_client.on(events.NewMessage)
 async def on_userbot_media(event):
     if not event.media:
         return
-    if not is_authorized(event.sender_id):
+    if event.chat_id not in INGEST_CHATS or not is_authorized(event.sender_id):
         return
 
-    if not active_selection.get("course") or not active_selection.get("subject") or not active_selection.get("section"):
-        await event.respond("Pick a **Course**, **Subject**, and **Section** using your bot buttons first.")
+    if not active_selection.get("course") or not active_selection.get("subject"):
+        await post_status("Not queued. Pick a **Course** and **Subject** first, then send the file again.")
         return
 
     dedup_key = f"{event.chat_id}:{event.id}"
@@ -947,8 +1107,9 @@ async def on_userbot_media(event):
     path_parts = [
         node_label(active_selection["course"]),
         node_label(active_selection["subject"]),
-        node_label(active_selection["section"]),
     ]
+    if active_selection.get("section"):
+        path_parts.append(node_label(active_selection["section"]))
     if active_selection.get("subsection"):
         path_parts.append(node_label(active_selection["subsection"]))
 
@@ -966,19 +1127,22 @@ async def on_userbot_media(event):
         "mode": active_selection.get("mode", "video"),
         "course_id": active_selection["course"].get("id"),
         "subject_id": active_selection["subject"].get("id"),
-        "section_id": active_selection["section"].get("id"),
+        "section_id": (active_selection.get("section") or {}).get("id"),
         "subsection_id": active_selection["subsection"].get("id") if active_selection.get("subsection") else None,
         "path_label": " -> ".join(path_parts),
     }
+    queued_entry["size"] = getattr(event.message.file, "size", None)
+    nodes = {k: active_selection.get(k) for k in ("course", "subject", "section", "subsection")}
+    label = queued_entry["path_label"]
+    recent[:] = ([{"label": label, "nodes": nodes}] + [r for r in recent if r["label"] != label])[:5]
+    key = dup_key(queued_entry)
+    if key in done_keys or any(dup_key(i) == key for i in pending_queue + [i for i, _ in running.values()]):
+        held.append(queued_entry)
+        await post_status(f"Duplicate, not queued: `{exact_name}`", buttons=[[Button.inline("Add held duplicates", b"add_dupes")]])
+        return
     pending_queue.append(queued_entry)
     save_state()
-    display_title = apply_duration_to_title(
-        exact_title, duration_sec, is_note=queued_entry["mode"] == "note"
-    )
-    await event.respond(
-        f"Queued (`#{len(pending_queue)}`): `{display_title}`\n"
-        f"Target: `{queued_entry['path_label']}`"
-    )
+    schedule_refresh()
 
 
 async def main():
@@ -991,6 +1155,8 @@ async def main():
     await bot_client.start(bot_token=TG_BOT_TOKEN)
     bot_me = await bot_client.get_me()
 
+    INGEST_CHATS.update({me.id, bot_me.id})
+    print(await check_bunny())
     print(f"Userbot logged in as {me.first_name} ({me.id})")
     print(f"Button bot logged in as @{bot_me.username}")
     print(f"Temp directory: {TEMP_DIR} | Download connections: {DOWNLOAD_CONNECTIONS}")
