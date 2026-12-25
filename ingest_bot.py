@@ -4,6 +4,9 @@ import copy
 import re
 import gc
 import json
+import logging
+from collections import deque
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import tempfile
@@ -39,10 +42,60 @@ BUNNY_STREAM_LIBRARY_ID = require_env("BUNNY_STREAM_LIBRARY_ID")
 BUNNY_STREAM_API_KEY = require_env("BUNNY_STREAM_API_KEY")
 
 ALLOWED_USER_ID = int(os.environ["ALLOWED_USER_ID"]) if os.environ.get("ALLOWED_USER_ID", "").strip() else None
-DOWNLOAD_CONNECTIONS = int(os.environ.get("DOWNLOAD_CONNECTIONS") or "8")
+DOWNLOAD_CONNECTIONS = int(os.environ.get("DOWNLOAD_CONNECTIONS") or "4")
 TEMP_DIR = "/kaggle/tmp" if os.path.isdir("/kaggle/tmp") else "/tmp/tg_ingest_work"
 STATE_FILE = os.path.join(TEMP_DIR, "ingest_state.json")
 # ----------------------------------------------------------------
+
+LOG_BOT_TOKEN = os.environ.get("LOG_BOT_TOKEN", "").strip()
+LOG_CHAT_ID = os.environ.get("LOG_CHAT_ID", "").strip() or ALLOWED_USER_ID
+LOG_FILE = os.path.join(TEMP_DIR, "bot.log")
+SECRETS = [v for v in (TG_API_HASH, TG_BOT_TOKEN, TG_SESSION_STRING, INGEST_API_KEY, BUNNY_STREAM_API_KEY, LOG_BOT_TOKEN) if len(v) > 5]
+log_buffer: deque = deque(maxlen=3000)
+
+
+class Redact(logging.Formatter):
+    def format(self, record):
+        text = super().format(record)
+        for secret in SECRETS:
+            text = text.replace(secret, "***")
+        return text
+
+
+class Relay(logging.Handler):
+    def emit(self, record):
+        log_buffer.append(self.format(record))
+
+
+os.makedirs(TEMP_DIR, exist_ok=True)
+for handler in (RotatingFileHandler(LOG_FILE, maxBytes=5_000_000, backupCount=1, encoding="utf-8"), Relay()):
+    handler.setFormatter(Redact("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.getLogger().addHandler(handler)
+logging.getLogger().setLevel(logging.INFO)
+log = logging.getLogger("ingest")
+
+
+async def flush_logs():
+    if not (LOG_BOT_TOKEN and LOG_CHAT_ID and log_buffer):
+        return
+    text = ""
+    while log_buffer and len(text) + len(log_buffer[0][:3500]) < 3800:
+        text += log_buffer.popleft()[:3500] + "\n"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"https://api.telegram.org/bot{LOG_BOT_TOKEN}/sendMessage",
+                                    json={"chat_id": LOG_CHAT_ID, "text": text}, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                if resp.status != 200:
+                    print(f"Log bot send failed: {resp.status}")
+    except Exception as e:
+        print(f"Log bot unreachable: {type(e).__name__}")
+
+
+async def log_relay():
+    while True:
+        await asyncio.sleep(4)
+        await flush_logs()
+
 
 user_client = TelegramClient(
     StringSession(TG_SESSION_STRING),
@@ -83,6 +136,7 @@ class LiveStatus:
         d = _current.get()
         if key == "stage" and d.get("stage") != value:
             d["since"] = time.time()
+            log.info("%s: %s", d.get("name"), value)
         d[key] = value
 
 
@@ -184,7 +238,7 @@ def friendly(err) -> str:
                       ("Bunny", "Bunny upload failed."), ("API registration", "Your website API refused it."),
                       ("Download", "Telegram download failed.")):
         if key in t:
-            return f"{text} ({t[:80]})"
+            return f"{text} ({t[:400]})"
     return t[:120]
 
 
@@ -222,14 +276,22 @@ async def read_json(resp):
 
 
 async def with_retries(label, fn, attempts=4):
-    for n in range(1, attempts + 1):
+    n = waits = 0
+    while True:
         try:
             return await fn()
         except Exception as e:
-            print(f"{label}: attempt {n}/{attempts} failed: {e!r}")
-            if n == attempts:
+            wait = getattr(e, "seconds", None)
+            if wait is not None and waits < 100:
+                waits += 1
+                log.warning("%s: Telegram asked to wait %ss", label, wait)
+                await asyncio.sleep(wait + 1)
+                continue
+            n += 1
+            log.warning("%s: attempt %s/%s failed", label, n, attempts, exc_info=True)
+            if n >= attempts:
                 raise RuntimeError(f"{label}: {e!r}") from e
-            await asyncio.sleep(getattr(e, "seconds", 2 ** n))
+            await asyncio.sleep(2 ** n)
 
 
 async def check_bunny() -> str:
@@ -413,7 +475,7 @@ async def fast_download_media(client: TelegramClient, message, dest_path: str, s
         for _ in range(conn_count):
             senders.append(await _create_dc_sender(client, dc_id))
     except Exception as e:
-        print(f"Fast download unavailable, using single stream: {e!r}")
+        log.warning(f"Fast download unavailable, using single stream: {e!r}")
         for s in senders:
             try:
                 await s.disconnect()
@@ -466,7 +528,7 @@ async def fast_download_media(client: TelegramClient, message, dest_path: str, s
                     )
             queue.task_done()
 
-    tasks = [asyncio.create_task(worker(s)) for s in senders for _ in range(3)]
+    tasks = [asyncio.create_task(worker(s)) for s in senders]
     try:
         await asyncio.gather(*tasks)
     finally:
@@ -492,6 +554,7 @@ async def upload_video_to_bunny(file_path: str, title: str, status_cb=None) -> s
     async with aiohttp.ClientSession(connector=connector) as session:
         async with session.post(create_url, headers=headers, json={"title": title}, timeout=aiohttp.ClientTimeout(total=30)) as resp:
             body = await read_json(resp)
+            log.info("Bunny create -> %s %s", resp.status, body)
             if resp.status >= 400:
                 raise RuntimeError(f"Bunny create video failed ({resp.status}): {body}")
             video_id = body.get("guid") or body.get("videoId") or body.get("id")
@@ -550,7 +613,7 @@ async def register_video_in_api(item: dict, bunny_video_id: str, final_title: st
     live_status["stage"] = "Registering video in API"
     payload = {
         "title": final_title if final_title is not None else item["title"],
-        "filename": item["filename"],
+        "filename": final_title or item["filename"],
         "bunnyVideoId": bunny_video_id,
         "bunny_video_id": bunny_video_id,
         "libraryId": BUNNY_STREAM_LIBRARY_ID,
@@ -569,6 +632,7 @@ async def register_video_in_api(item: dict, bunny_video_id: str, final_title: st
     async with aiohttp.ClientSession() as session:
         async with session.post(url, headers={**api_headers(), "Content-Type": "application/json"}, json=payload, timeout=aiohttp.ClientTimeout(total=30)) as resp:
             data = await read_json(resp)
+            log.info("POST %s sent=%s -> %s %s", url, payload, resp.status, data)
             if resp.status >= 400:
                 raise RuntimeError(f"API /api/ingest/videos failed ({resp.status}): {data}")
             return data
@@ -599,6 +663,7 @@ async def register_note_in_api(item: dict, file_path: str) -> dict:
         async with aiohttp.ClientSession() as session:
             async with session.post(url, headers=api_headers(), data=form, timeout=aiohttp.ClientTimeout(total=900)) as resp:
                 data = await read_json(resp)
+                log.info("POST %s sent=%s -> %s %s", url, item["filename"], resp.status, data)
                 if resp.status >= 400:
                     raise RuntimeError(f"API /api/ingest/notes failed ({resp.status}): {data}")
                 live_status["ul_pct"] = 100.0
@@ -710,6 +775,23 @@ def dup_key(item):
     return "|".join(str(item.get(k)) for k in ("mode", "subject_id", "section_id", "subsection_id", "filename", "size"))
 
 
+async def find_duration(path, bunny_id):
+    try:
+        if path and os.path.getsize(path):
+            p = await asyncio.create_subprocess_exec(
+                "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path,
+                stdout=asyncio.subprocess.PIPE)
+            out, _ = await p.communicate()
+            return round(float(out)) or None
+        url = f"https://video.bunnycdn.com/library/{BUNNY_STREAM_LIBRARY_ID}/videos/{bunny_id}"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers={"AccessKey": BUNNY_STREAM_API_KEY}, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                return (await resp.json()).get("length") or None
+    except Exception as e:
+        log.warning(f"Could not read duration: {e!r}")
+        return None
+
+
 async def process_single_item(item: dict, progress: dict, previous, finished):
     _current.set(progress)
     temp_path = None
@@ -733,9 +815,11 @@ async def process_single_item(item: dict, progress: dict, previous, finished):
         is_note = item["mode"] == "note" or (
             not item["is_video"]
             and item["filename"].lower().endswith((".pdf", ".doc", ".docx", ".ppt", ".pptx", ".txt", ".zip")))
-        title = apply_duration_to_title(item["title"], item.get("duration_sec"), is_note)
         if not item.get("bunny_id"):
             await with_retries("Download", download)
+        if not is_note and not item.get("duration_sec"):
+            item["duration_sec"] = await find_duration(None if item.get("bunny_id") else temp_path, item.get("bunny_id"))
+        title = apply_duration_to_title(item["title"], item.get("duration_sec"), is_note)
         if not is_note and not item.get("bunny_id"):
             item["bunny_id"] = await with_retries("Bunny upload", lambda: upload_video_to_bunny(temp_path, title))
         live_status["stage"] = "Waiting for earlier file"
@@ -745,9 +829,11 @@ async def process_single_item(item: dict, progress: dict, previous, finished):
             await with_retries("Note upload", lambda: register_note_in_api(item, temp_path))
         else:
             await with_retries("API registration", lambda: register_video_in_api(item, item["bunny_id"], final_title=title))
+        log.info("Uploaded: %s", item["filename"])
         results["ok"] += 1
         done_keys.append(dup_key(item))
     except Exception as e:
+        log.exception("Failed: %s", item["filename"])
         item["last_error"] = str(e)
         failed_items.append({k: v for k, v in item.items() if k != "message"})
         results["failed"].append(f"`{item['filename']}`: {friendly(e)}")
@@ -767,6 +853,8 @@ async def run_queue_worker():
         while running or (pending_queue and not stopping):
             while pending_queue and len(running) < PARALLEL_FILES and not stopping:
                 item, progress, finished = pending_queue.pop(0), {}, asyncio.Event()
+                progress["name"] = item["filename"]
+                log.info("Starting %s", {k: v for k, v in item.items() if k != "message"})
                 task = asyncio.create_task(process_single_item(item, progress, previous, finished))
                 running[task], previous = (item, progress), finished
             save_state()
@@ -811,6 +899,12 @@ async def on_bot_upload_cmd(event):
     asyncio.create_task(run_queue_worker())
 
 
+@bot_client.on(events.NewMessage(pattern=r"^/logs$"))
+async def on_logs(event):
+    if is_authorized(event.sender_id):
+        await event.respond("Full log", file=LOG_FILE)
+
+
 @bot_client.on(events.NewMessage(pattern=r"^/clear$"))
 async def on_bot_clear_cmd(event):
     if not is_authorized(event.sender_id):
@@ -846,6 +940,7 @@ async def on_bot_callback(event):
     status_chat_id = event.chat_id
 
     data = event.data.decode("utf-8", errors="ignore")
+    log.info("Button: %s", data)
     try:
         global stopping
         if data == "stop":
@@ -1083,6 +1178,7 @@ async def on_bot_callback(event):
             asyncio.create_task(run_queue_worker())
 
     except Exception as e:
+        log.warning("Button %s", data, exc_info=True)
         if "not modified" not in str(e).lower():
             await event.respond(f"Selection error: {e}")
 
@@ -1140,18 +1236,22 @@ async def on_userbot_media(event):
         held.append(queued_entry)
         await post_status(f"Duplicate, not queued: `{exact_name}`", buttons=[[Button.inline("Add held duplicates", b"add_dupes")]])
         return
+    log.info("Queued %s -> %s (duration=%s size=%s)", exact_name, label, duration_sec, queued_entry["size"])
     pending_queue.append(queued_entry)
     save_state()
     schedule_refresh()
 
 
 async def main():
-    global owner_user_id
+    global owner_user_id, LOG_CHAT_ID
     load_state()
     await user_client.start(bot_token=None)
     me = await user_client.get_me()
     if owner_user_id is None:
         owner_user_id = me.id
+    LOG_CHAT_ID = LOG_CHAT_ID or me.id
+    relay = asyncio.create_task(log_relay())
+    log.info("Bot starting")
     await bot_client.start(bot_token=TG_BOT_TOKEN)
     bot_me = await bot_client.get_me()
 
@@ -1171,4 +1271,14 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    async def run():
+        try:
+            await main()
+        except BaseException:
+            log.exception("Bot stopped")
+            raise
+        finally:
+            for _ in range(5):
+                await flush_logs()
+
+    asyncio.run(run())
