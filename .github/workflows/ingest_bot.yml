@@ -27,9 +27,14 @@ jobs:
           key: state-${{ github.run_id }}
           restore-keys: state-
 
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
       - name: Run ingest bot
         timeout-minutes: 340
         env:
+          LOG_BOT_TOKEN: ${{ secrets.LOG_BOT_TOKEN }}
+          LOG_CHAT_ID: ${{ secrets.LOG_CHAT_ID }}
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
